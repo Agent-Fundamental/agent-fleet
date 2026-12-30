@@ -87,8 +87,8 @@ TOML table. Antigravity's [indicators](config/settings.json) display usage.
 
 Run `python demo.py` with pytest and PyYAML installed to try the four tools
 in a temporary home. It fetches pinned sources, uses a simulated provider,
-rejects a floating image tag, passes a pinned image and pytest, declines
-delivery at the approval prompt and reads back a local handoff.
+rejects a floating image tag, passes a pinned image and pytest, simulates
+both refusal and approval without delivery and reads back a local handoff.
 
 In a trusted Git repository, `fleet init --ci --apply` adds sample contracts,
 the evaluator and a GitHub workflow. Review and commit them before use.
