@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+venv="${HOME}/.local/share/agent-fleet/venv"
+if command -v uv >/dev/null 2>&1; then
+    if [ ! -x "$venv/bin/python" ]; then uv venv --python 3.12 "$venv"; fi
+    uv pip install --python "$venv/bin/python" 'pytest>=8,<10' 'pyyaml>=6,<7'
+else
+    python3 -c 'import sys; sys.exit("Use Python 3.10+ or uv" if sys.version_info < (3, 10) else 0)'
+    if [ ! -x "$venv/bin/python" ]; then python3 -m venv "$venv"; fi
+    "$venv/bin/python" -m pip install 'pytest>=8,<10' 'pyyaml>=6,<7'
+fi
+"$venv/bin/python" -I fleet install --with-tools --apply "$@"
+"$venv/bin/python" -I fleet doctor --strict
