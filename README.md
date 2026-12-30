@@ -67,6 +67,7 @@ prefix is an instruction. It cannot change sandbox permissions or remove
 context already injected. Inspect provider permissions and inherited MCP
 servers. Use isolated workspaces without production credentials.
 
+The installer honors an absolute `CODEX_HOME` for Codex files.
 Codex uses [the worker profile](config/worker.config.toml) only for worker
 calls. Check that your account supports its model ID. For an existing config,
 merge [the 150,000-token compact limit](config/config.toml) above the first

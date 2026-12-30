@@ -8,7 +8,7 @@ import sqlite3
 
 CORRECTION = re.compile(r"\b(sai|nhầm|không phải|ko phải|chưa đúng|sao lại|revert|wrong|undo|ủa)\b", re.I)
 DELEGATE = re.compile(
-    r'codex exec|agy --model|kiro-cli chat|invoke_sub_agent|"Task"|subagent|agent-review|'
+    r'codex exec|agy --model|kiro-cli chat|invoke_sub_agent|"Task"|subagent|agent-review|fleet (?:worker|review)\b|'
     r'\[tool_use:(?:Task|Agent|(?:(?:functions|collaboration)\.)?spawn_agent)\]', re.I)
 DASH = re.compile(r"[\u2013\u2014]")
 
@@ -16,7 +16,7 @@ DASH = re.compile(r"[\u2013\u2014]")
 def sessions(path, days):
     query = """
         SELECT session_id, role, timestamp, content FROM messages
-        WHERE session_id IN (SELECT session_id FROM messages WHERE timestamp >= date('now', ?))
+        WHERE timestamp >= date('now', ?)
         ORDER BY session_id, seq
     """
     rows = {}
