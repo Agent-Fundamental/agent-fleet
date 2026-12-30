@@ -6,14 +6,26 @@ review. Each agent keeps its own login. No background service is required.
 
 ## Install
 
-Use a trusted checkout on macOS or Linux with Git and Python 3.10+.
-Install and sign in to the agent CLIs you use separately. Choose a Python
-environment with pytest for LoopKit test gates and PyYAML for contract checks.
-Put `~/.local/bin` on your PATH.
+Use a trusted checkout on macOS or Linux with Git and either uv or Python
+3.10+ with venv. Install at least one provider CLI. Sign in separately.
+Put `~/.local/bin` on your PATH and keep the checkout in place.
 
 ```sh
 git clone https://github.com/Agent-Fundamental/agent-fleet.git
 cd agent-fleet
+./bootstrap
+fleet doctor --strict
+```
+
+The installer prepares a virtual environment with pytest and PyYAML, installs
+the three pinned tools and checks the result. Use `./bootstrap --shared-only`
+to skip provider configurations. A launcher for a different checkout or
+Python environment is preserved as a conflict. Inspect and move it aside
+before switching installations. Strict checks include the Python
+dependencies, all three pinned tools and at least one provider on PATH.
+To preview and install using your own Python environment instead, run
+
+```sh
 ./fleet install --with-tools
 ./fleet install --with-tools --apply
 fleet doctor
@@ -73,18 +85,58 @@ calls. Check that your account supports its model ID. For an existing config,
 merge [the 150,000-token compact limit](config/config.toml) above the first
 TOML table. Antigravity's [indicators](config/settings.json) display usage.
 
-LoopKit calls Claude directly. Fleet disables delivery even after approval.
-Use `--tools` only for trusted tickets in an isolated repo. Generated tests
-and explicit gate commands can execute local code even without agent tools.
-Inspect the actual gate and diff. A compile check alone cannot establish
-the acceptance criteria. Use LoopKit directly for its native delivery workflow.
+## Run a checked ticket
+
+Run `python demo.py` with pytest and PyYAML installed to try the four tools
+in a temporary home. It fetches pinned sources, uses a simulated provider,
+rejects a floating image tag, passes a pinned image and pytest, simulates
+both refusal and approval without delivery and reads back a local handoff.
+
+In a trusted Git repository, `fleet init --ci --apply` adds sample contracts,
+the evaluator and a GitHub workflow. Review and commit them before use.
+
+```sh
+fleet run --provider codex --reviewer agy --trust-contracts --max-calls 6 \
+  --max-tokens 100000 'Implement unique(ids) DoD: WHEN invoice IDs repeat SHALL return False'
+fleet usage
+fleet handoff --goal 'Check duplicates' --done 'Ran ticket' --next 'Review diff' --run latest
+fleet handoff --json
+```
+
+Text roles default to Claude. With `--provider auto`, Claude routes and
+reviews, Codex implements code and infra, and Antigravity derives tests.
+Select `claude`, `codex`, `agy` or `kiro` explicitly for all roles or override
+the reviewer. Each `--fallback NAME` authorizes sending the same prompt to
+another provider on a recognized quota error code or exact CLI diagnostic.
+Other failures stop the run. Fleet sends ticket prompts through stdin.
+Use a current CLI supporting the worker flags and Antigravity stream JSON.
+
+The default cap is 12 calls including retries. Optional token and USD limits
+are checked between calls and on receiving results. A single request can
+overshoot. For providers without reported cost, supply a blended rate such
+as `--price codex=2` in USD per million tokens when using `--max-usd`.
+Missing usage blocks the corresponding limit, including Kiro token budgets.
+`fleet usage RUN_ID` shows each attempt. Totals count known values and
+separately report unpriced or unmetered calls. The ledger excludes prompts
+and replies. Direct worker and review commands run outside this ledger.
+
+Use an isolated account or container with no sensitive data. Text roles
+use temporary working directories. Claude tools and Codex shell commands
+are disabled. Antigravity plan mode and Kiro tool permissions can still
+allow local reads. Generated tests and gate
+commands can execute code. Inspect the evaluator before allowing
+`--trust-contracts`. Native Claude `--tools` also trusts contracts and
+disables Fleet routing and budgets. Inspect the gate and diff before approval.
+Fleet always disables delivery. Use LoopKit directly for its delivery workflow.
 
 ## Local state
 
 Keep project invariants in contracts and test them. Record decisions in the
-project's ratchet. For cross-session work, check `git check-ignore .agents/task.md`
-before using local handoff notes. Exclude `.agents/`, `.loopkit_memory/` and
-`run_journal.jsonl` locally. Retrieve history only as needed.
+project's ratchet. Fleet keeps the LoopKit journal and memory by project path
+under `~/.local/state/agent-fleet/projects/` and usage under `runs/` beside it.
+The handoff command uses chist to write an ignored `.agents/task.md` in
+the repository. Add `--session ID` to point to an existing local session.
+Keep sensitive details out of notes and retrieve history only as needed.
 
 Optional tools stay off by default. [The evaluator](eval/fleet_eval.py) reads
 a local chist database for aggregate turn, correction and delegation counts.

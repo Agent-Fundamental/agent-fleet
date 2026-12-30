@@ -2,6 +2,7 @@
 """Shared rules, skills and scoped workers for local coding agents."""
 import argparse
 from contextlib import ExitStack
+import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +16,9 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import providers
+
 HOME = Path.home()
 FLEET = HOME / ".config/agent-fleet"
 AGENTS = json.loads((ROOT / "config/agents.json").read_text())
@@ -182,7 +186,7 @@ def dependencies(apply):
                 if not entry:
                     continue
                 rel = Path(os.fsdecode(entry))
-                if rel.suffix not in (".py", ".md", ".yml") or rel.name.endswith("-gate.yml"):
+                if rel.suffix not in (".py", ".md", ".yml") or rel.name == "gitlab-contracts-gate.yml":
                     continue
                 path = Path(directory) / rel
                 if path.is_symlink() or not path.is_file():
@@ -193,7 +197,7 @@ def dependencies(apply):
     return errors
 
 
-def init(apply):
+def init(apply, ci):
     template = pinned("ai-delivery-bible") / "templates"
     if not installed("ai-delivery-bible"):
         raise ValueError("run fleet deps --apply first")
@@ -201,10 +205,13 @@ def init(apply):
     for pattern in ("AGENTS.md", "contracts/*.yml", "ci/*.py"):
         for path in sorted(template.glob(pattern)):
             errors += place(Path.cwd(), path.relative_to(template), path.read_bytes(), apply)
+    if ci and not errors:
+        workflow = (template / "ci/github-contracts-gate.yml").read_bytes()
+        errors += place(Path.cwd(), ".github/workflows/contracts-gate.yml", workflow, apply)
     return errors
 
 
-def tool(name, argv):
+def tool(name, argv, data=None):
     module, root = {
         "loopkit": ("loopkit.fronts.cli", pinned("loopkit") / "src"),
         "chist": ("chistlib.cli", pinned("chist")),
@@ -216,10 +223,61 @@ def tool(name, argv):
             raise ValueError("LoopKit requires Python 3.10 or newer")
         os.environ["PATH"] = str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]
     code = f"import sys; sys.path.insert(0, sys.argv.pop(1)); from {module} import main; sys.exit(main())"
-    return subprocess.call([sys.executable, "-I", "-B", "-c", code, str(root), *argv])
+    return subprocess.run([sys.executable, "-I", "-B", "-c", code, str(root), *argv],
+                          input=data, text=True).returncode
 
 
-def doctor(status=False):
+def project_state():
+    result = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    base = result.stdout.removesuffix("\n") if result.returncode == 0 else str(Path.cwd())
+    return providers.ROOT / "projects" / hashlib.sha256(os.fsencode(base)).hexdigest()
+
+
+def run_ticket(args):
+    state = project_state()
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (state / "ticket.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another ticket is running in this checkout")
+        return execute_ticket(args, state)
+
+
+def execute_ticket(args, state):
+    os.environ.update(LOOPKIT_DELIVER="0", LOOPKIT_ENABLE_TOOLS=str(int(args.tools)),
+                      LOOPKIT_TRUST_CONTRACTS=str(int(args.trust_contracts or args.tools)),
+                      LOOPKIT_MEMORY_DIR=str(state / "memory"), LOOPKIT_JOURNAL_DIR=str(state))
+    if args.tools:
+        if (args.provider != "claude" or args.reviewer or args.fallback or args.price or
+                any(v is not None for v in (args.max_tokens, args.max_usd, args.max_calls))):
+            raise ValueError("--tools requires native Claude without Fleet routing or budgets")
+        os.environ.pop("LOOPKIT_FLEET", None)
+        return tool("loopkit", ["run", "--", args.ticket])
+    os.environ["LOOPKIT_FLEET"] = str(ROOT / "fleet")
+    if args.max_calls is None:
+        args.max_calls = 12
+    run = providers.setup(args)
+    result = tool("loopkit", ["run", "--", args.ticket])
+    if providers.ledger(run).exists():
+        providers.report(run)
+    return result
+
+
+def handoff(args):
+    flags = ["handoff"] + (["--json"] if args.json else [])
+    fields = {k: getattr(args, k) for k in ("goal", "done", "next", "run", "session") if getattr(args, k) is not None}
+    if not fields:
+        return tool("chist", flags)
+    if fields.get("run") == "latest":
+        runs = json.loads((project_state() / "memory/registry.json").read_text())
+        if not runs:
+            raise ValueError("no runs in this project")
+        fields["run"] = max(runs, key=lambda key: runs[key]["updated_at"])
+    return tool("chist", [*flags, "--write"], json.dumps(fields, ensure_ascii=False))
+
+
+def doctor(status=False, strict=False):
     errors = 0
     for name, agent in AGENTS.items():
         print(name, "available" if shutil.which(agent["cli"]) else "CLI missing")
@@ -232,7 +290,7 @@ def doctor(status=False):
                         errors += 1
     for name in SOURCES:
         present = installed(name)
-        if not present and pinned(name).exists():
+        if not present and (strict or pinned(name).exists()):
             print("incomplete", name)
             errors += 1
         print(name, LOCK[name]["rev"][:12], "installed" if present else "unavailable")
@@ -241,6 +299,15 @@ def doctor(status=False):
             if not (HOME / rel).is_file():
                 print("missing", rel)
                 errors += 1
+    if strict:
+        import importlib.util
+        for module in ("pytest", "yaml"):
+            if importlib.util.find_spec(module) is None:
+                print("missing Python module", module)
+                errors += 1
+        if not any(shutil.which(a["cli"]) for a in AGENTS.values()):
+            print("missing all provider CLIs")
+            errors += 1
     return errors
 
 
@@ -250,16 +317,32 @@ def main():
     for name in ("install", "sync", "init", "deps"):
         p = sub.add_parser(name)
         p.add_argument("--apply", action="store_true", help="create missing entries")
+        if name == "init":
+            p.add_argument("--ci", action="store_true", help="install the GitHub contract workflow")
         if name == "install":
             p.add_argument("--with-tools", action="store_true")
             p.add_argument("--shared-only", action="store_true", help="keep existing agent setup")
-    for name in ("doctor", "status"):
-        sub.add_parser(name)
+    sub.add_parser("doctor").add_argument("--strict", action="store_true")
+    sub.add_parser("status")
     for name in ("skills", "agents"):
         sub.add_parser(name).add_argument("action", choices=["list"])
     run = sub.add_parser("run")
     run.add_argument("ticket")
     run.add_argument("--tools", action="store_true", help="allow tool use in a trusted workspace")
+    run.add_argument("--trust-contracts", action="store_true", help="allow the repo contract evaluator")
+    run.add_argument("--provider", choices=(*providers.PROVIDERS, "auto"), default="claude")
+    run.add_argument("--reviewer", choices=providers.PROVIDERS)
+    run.add_argument("--fallback", choices=providers.PROVIDERS, action="append", default=[])
+    run.add_argument("--max-calls", type=int)
+    run.add_argument("--max-tokens", type=int)
+    run.add_argument("--max-usd", type=float)
+    run.add_argument("--price", action="append", default=[], metavar="PROVIDER=USD_PER_MTOK")
+    sub.add_parser("invoke", help="LoopKit text bridge").add_argument("role", choices=providers.ROLES)
+    sub.add_parser("usage").add_argument("run", nargs="?")
+    note = sub.add_parser("handoff")
+    for field in ("goal", "done", "next", "session", "run"):
+        note.add_argument("--" + field)
+    note.add_argument("--json", action="store_true")
     sub.add_parser("resume").add_argument("session", nargs="?")
     sub.add_parser("search").add_argument("query")
     sub.add_parser("index")
@@ -276,9 +359,9 @@ def main():
     if cmd == "deps":
         return dependencies(args.apply)
     if cmd == "init":
-        return init(args.apply)
+        return init(args.apply, args.ci)
     if cmd in ("doctor", "status"):
-        return doctor(cmd == "status")
+        return doctor(cmd == "status", getattr(args, "strict", False))
     if cmd == "skills":
         for item in skills():
             print(item.name)
@@ -286,9 +369,16 @@ def main():
         for name, agent in AGENTS.items():
             print(name, agent["cli"], agent["rules"], agent["skills"])
     if cmd == "run":
-        os.environ["LOOPKIT_DELIVER"] = "0"
-        os.environ["LOOPKIT_ENABLE_TOOLS"] = "1" if args.tools else "0"
-        return tool("loopkit", ["run", "--", args.ticket])
+        return run_ticket(args)
+    if cmd == "invoke":
+        if not os.environ.get("FLEET_RUN") or os.environ.get("LOOPKIT_NO_BRAIN"):
+            raise ValueError("invoke requires a Fleet run outside a gate")
+        print(json.dumps({"text": providers.invoke(args.role, json.load(sys.stdin))}))
+        return 0
+    if cmd == "usage":
+        return providers.report(args.run)
+    if cmd == "handoff":
+        return handoff(args)
     if cmd == "resume":
         return tool("chist", ["resume", args.session or "--last"])
     if cmd == "index":
