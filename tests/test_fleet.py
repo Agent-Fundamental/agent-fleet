@@ -110,6 +110,24 @@ def test_private_inputs_and_structured_quota():
     assert providers.quota_error(subprocess.CompletedProcess([], 1, '{"error":{"code":429}}', ""))
 
 
+def test_failed_and_interrupted_usage(setup, monkeypatch, capsys):
+    def fail(cmd, **kwargs):
+        data = {"is_error": True, "total_cost_usd": 0.5, "usage": {"total_tokens": 90}}
+        return subprocess.CompletedProcess(cmd, 1, json.dumps(data), "")
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(ValueError, match="failed"):
+        providers.invoke("router", {"prompt": "t"})
+    monkeypatch.setattr(subprocess, "run", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        providers.invoke("code", {"prompt": "t"})
+    providers.report("0" * 32)
+    usage = json.loads(capsys.readouterr().out)
+    assert (usage["calls"], usage["tokens"], usage["usd"], usage["unpriced"]) == (2, 90, 0.5, 1)
+    assert [e["status"] for e in usage["events"]] == ["failed", "started"]
+
+
 def test_expired_bridge_never_starts_a_provider(setup, monkeypatch):
     monkeypatch.setenv("LOOPKIT_CLAUDE_TIMEOUT", "1")
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("unexpected call"))

@@ -28,6 +28,7 @@ def setup(args):
         if value is not None and (value <= 0 or not math.isfinite(value)):
             raise ValueError("limits and prices must be positive and finite")
     run = uuid4().hex
+    ledger(run).touch(mode=0o600, exist_ok=False)
     os.environ.update(FLEET_LIMITS=json.dumps(options), FLEET_RUN=run)
     print("Fleet run", run, flush=True)
     return run
@@ -88,9 +89,9 @@ def parse(name, raw):
         messages = [e["item"]["text"] for e in events if e.get("type") == "item.completed"
                     and e.get("item", {}).get("type") == "agent_message"]
         usage = [e.get("usage") for e in events if e.get("type") == "turn.completed"]
-        if not messages or not usage or any(e.get("type") in ("turn.failed", "error") for e in events):
-            raise ValueError("codex failed")
-        return messages[-1], sum(u["input_tokens"] + u["output_tokens"] for u in usage), None
+        failed = not messages or not usage or any(e.get("type") in ("turn.failed", "error") for e in events)
+        tokens = sum(u["input_tokens"] + u["output_tokens"] for u in usage) if usage else None
+        return None if failed else messages[-1], tokens, None
     if name == "agy":
         events = [json.loads(line) for line in raw.splitlines() if line.strip()]
         if not events or events[-1].get("event") != "result":
@@ -98,14 +99,14 @@ def parse(name, raw):
         data = events[-1]["result"]
     else:
         data = json.loads(raw)
-    if data.get("is_error") or data.get("error") or data.get("status") in ("error", "failed"):
-        raise ValueError("provider error")
+    failed = data.get("is_error") or data.get("error") or data.get("status") in ("error", "failed")
     usage = data.get("usage") or {}
     tokens = usage.get("total_tokens")
     if tokens is None and "input_tokens" in usage and "output_tokens" in usage:
         tokens = sum(usage.get(k, 0) for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens",
                                                "cache_read_input_tokens", "thinking_tokens"))
-    return data["result" if name == "claude" else "response"], tokens, data.get("total_cost_usd")
+    reply = data.get("result" if name == "claude" else "response")
+    return None if failed else reply, tokens, data.get("total_cost_usd")
 
 
 def ledger(run):
@@ -123,13 +124,22 @@ def totals(rows):
                 unpriced=sum(r["usd"] is None for r in rows))
 
 
+def attempts(stream):
+    rows = {}
+    for i, line in enumerate(stream):
+        entry = json.loads(line)
+        rows[entry.get("id", i)] = entry
+    return list(rows.values())
+
+
 def report(run=None):
     paths = [ledger(run)] if run else sorted((ROOT / "runs").glob("*.jsonl"))
     rows = []
     for path in paths:
         if path.is_symlink():
             raise ValueError("symlinked usage log")
-        rows += [json.loads(s) for s in path.read_text().splitlines()]
+        with path.open() as stream:
+            rows += attempts(stream)
     print(json.dumps(dict(**totals(rows), **({"events": rows} if run else {}))))
 
 
@@ -143,7 +153,7 @@ def invoke(role, payload):
     with os.fdopen(fd, "a+") as stream, TemporaryDirectory(prefix="fleet-text-") as cwd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         stream.seek(0)
-        rows = [json.loads(s) for s in stream]
+        rows = attempts(stream)
         for name in route(role, opts):
             spent = totals(rows)
             for key in ("calls", "tokens", "usd"):
@@ -162,15 +172,14 @@ def invoke(role, payload):
             timeout = deadline - time.monotonic()
             if timeout <= 0:
                 raise ValueError("provider deadline exhausted")
+            event["id"] = uuid4().hex
+            stream.write(json.dumps(dict(event, status="started")) + "\n")
+            stream.flush()
             try:
                 result = subprocess.run(cmd, input=stdin, text=True, capture_output=True, cwd=cwd, timeout=timeout)
-                if result.returncode:
-                    if quota_error(result):
-                        event["status"] = "quota"
-                    raise ValueError("provider exit")
+                if result.returncode and quota_error(result):
+                    event["status"] = "quota"
                 text, tokens, cost = parse(name, result.stdout)
-                if not isinstance(text, str) or not text.strip():
-                    raise ValueError("empty response")
                 if tokens is not None and (type(tokens) is not int or tokens < 0):
                     raise ValueError("invalid usage")
                 if cost is None and price and tokens is not None:
@@ -178,7 +187,10 @@ def invoke(role, payload):
                     event["estimated"] = True
                 if cost is not None and (type(cost) not in (float, int) or cost < 0 or not math.isfinite(cost)):
                     raise ValueError("invalid cost")
-                event.update(tokens=tokens, usd=cost, status="ok")
+                event.update(tokens=tokens, usd=cost)
+                if result.returncode or not isinstance(text, str) or not text.strip():
+                    raise ValueError("provider failed")
+                event["status"] = "ok"
                 if (opts["tokens"] and (tokens is None or spent["tokens"] + tokens > opts["tokens"])) or (
                         remaining is not None and (cost is None or cost > remaining)):
                     event["status"] = "budget"

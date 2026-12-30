@@ -2,6 +2,7 @@
 """Shared rules, skills and scoped workers for local coding agents."""
 import argparse
 from contextlib import ExitStack
+import fcntl
 import hashlib
 import json
 import os
@@ -228,13 +229,22 @@ def tool(name, argv, data=None):
 
 def project_state():
     result = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    base = result.stdout.strip() if result.returncode == 0 else str(Path.cwd())
+    base = result.stdout.removesuffix("\n") if result.returncode == 0 else str(Path.cwd())
     return providers.ROOT / "projects" / hashlib.sha256(os.fsencode(base)).hexdigest()
 
 
 def run_ticket(args):
     state = project_state()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (state / "ticket.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another ticket is running in this checkout")
+        return execute_ticket(args, state)
+
+
+def execute_ticket(args, state):
     os.environ.update(LOOPKIT_DELIVER="0", LOOPKIT_ENABLE_TOOLS=str(int(args.tools)),
                       LOOPKIT_TRUST_CONTRACTS=str(int(args.trust_contracts or args.tools)),
                       LOOPKIT_MEMORY_DIR=str(state / "memory"), LOOPKIT_JOURNAL_DIR=str(state))
@@ -264,7 +274,7 @@ def handoff(args):
         if not runs:
             raise ValueError("no runs in this project")
         fields["run"] = max(runs, key=lambda key: runs[key]["updated_at"])
-    return tool("chist", [*flags, "--write"], json.dumps(fields))
+    return tool("chist", [*flags, "--write"], json.dumps(fields, ensure_ascii=False))
 
 
 def doctor(status=False, strict=False):
