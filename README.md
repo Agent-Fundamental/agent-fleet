@@ -31,6 +31,8 @@ place. The launcher uses the interpreter and checkout chosen at install time.
 - Review conflicts manually. New files may already have been created when a
   conflict returns a nonzero status. Check paths before undoing an install.
   Remove only the files or links Fleet reported creating.
+- Fleet checks the installed source files against the digest in the lockfile.
+  If files drift, inspect and move the affected revision aside before reinstalling.
 - `fleet status` lists installed tools. `fleet doctor` also checks for missing
   core files, incomplete dependency installs and broken skill links.
   CLI discovery checks PATH only. It never logs in or starts a paid session.
@@ -55,7 +57,7 @@ settings, private skills, MCP credentials and transcripts outside this repo.
 | Trace a caller | `fleet worker code "Trace the parser and cite lines"` | Codex worker profile in its read-only sandbox |
 | Summarize many files | `fleet worker research "Summarize docs/ in five bullets"` | Antigravity Medium, JSON output |
 | Second opinion | `fleet worker reader "Check the assumptions in README.md"` | Kiro with file reads trusted |
-| Review a committed branch | `fleet review origin/main` | Read the final verdict. Exit status reports CLI execution only |
+| Review a committed branch | Fetch the trusted remote, then `fleet review origin/main` | Accepts a local base. Read the final verdict. Exit status reports CLI execution only |
 | Start a project | `fleet init`, then `fleet init --apply` | [AI Delivery Bible](https://github.com/Agent-Fundamental/ai-delivery-bible) rules, sample contracts and checks in the current directory |
 | Resume work | `fleet index`, `fleet search "parser"`, `fleet resume ID` | [chist](https://github.com/Agent-Fundamental/chist) indexes local transcripts on explicit request |
 | Run a ticket | `fleet run 'Parse CSV DoD: WHEN invoice IDs repeat SHALL reject the file'` | [LoopKit](https://github.com/Agent-Fundamental/loopkit) owns routing, gate, review, retries and human approval |
@@ -85,6 +87,6 @@ before using local handoff notes. Exclude `.agents/`, `.loopkit_memory/` and
 
 Optional tools stay off by default. [The evaluator](eval/fleet_eval.py) reads
 a local chist database for aggregate turn, correction and delegation counts.
-PR lookups require explicit options. [The Git hook](hooks/dispatch) checks
+[The Git hook](hooks/dispatch) checks
 staged lines and commit messages for long dashes. Installation leaves your Git
 configuration untouched.

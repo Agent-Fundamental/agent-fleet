@@ -2,6 +2,7 @@
 """Shared rules, skills and scoped workers for local coding agents."""
 import argparse
 from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -58,9 +59,11 @@ def place(base, rel, data, apply, executable=False):
     if rel.is_absolute() or ".." in rel.parts or not rel.name:
         raise ValueError("unsafe destination")
     path = base / rel
-    if any((base / part).is_symlink() for part in reversed(rel.parents)):
-        print("blocked parent link", rel)
-        return 1
+    for part in reversed(rel.parents):
+        parent = base / part
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            print("blocked parent", rel)
+            return 1
     if path.is_symlink() or path.exists():
         if isinstance(data, Path):
             same = path.is_symlink() and path.readlink() == data and data.exists()
@@ -123,7 +126,7 @@ def sync(apply):
 
 
 def pinned(name):
-    rev = LOCK[name]
+    rev = LOCK[name]["rev"]
     if not re.fullmatch("[a-f0-9]{40}", rev):
         raise ValueError(f"invalid revision for {name}")
     return CACHE / name / rev
@@ -131,22 +134,28 @@ def pinned(name):
 
 def installed(name):
     root = pinned(name)
-    record = root / ".files"
-    if not record.is_file():
+    if root.is_symlink() or not root.is_dir():
         return False
-    files = json.loads(record.read_text())
-    return bool(files) and all((root / f).is_file() and not (root / f).is_symlink() for f in files)
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*"), key=lambda p: p.as_posix()):
+        if path.is_symlink():
+            return False
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            return False
+        rel = path.relative_to(root).as_posix().encode()
+        digest.update(rel + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest() == LOCK[name]["sha256"]
 
 
 def dependencies(apply):
     errors = 0
     for name, paths in SOURCES.items():
-        rev = LOCK[name]
+        rev = LOCK[name]["rev"]
         print(name, rev)
         if not apply or installed(name):
             continue
-        paths_installed = []
-        failed = 0
         with TemporaryDirectory() as directory:
             def git(*args):
                 return subprocess.check_output(["git", *args], cwd=directory, timeout=90)
@@ -171,12 +180,9 @@ def dependencies(apply):
                 path = Path(directory) / rel
                 if path.is_symlink() or not path.is_file():
                     raise ValueError("unexpected dependency file")
-                failed += place(HOME, pinned(name).relative_to(HOME) / rel, path.read_bytes(), True)
-                paths_installed.append(str(rel))
-        if not failed and paths_installed:
-            record = json.dumps(paths_installed).encode()
-            failed += place(HOME, pinned(name).relative_to(HOME) / ".files", record, True)
-        errors += failed or int(not installed(name))
+                errors += place(HOME, pinned(name).relative_to(HOME) / rel, path.read_bytes(), True)
+        if not installed(name):
+            raise ValueError(f"check the files under {pinned(name)} against fleet.lock")
     return errors
 
 
@@ -222,7 +228,7 @@ def doctor(status=False):
         if not present and pinned(name).exists():
             print("incomplete", name)
             errors += 1
-        print(name, LOCK[name][:12], "installed" if present else "optional")
+        print(name, LOCK[name]["rev"][:12], "installed" if present else "unavailable")
     if not status:
         for rel in [".config/agent-fleet/rules.md", ".local/bin/fleet"]:
             if not (HOME / rel).is_file():

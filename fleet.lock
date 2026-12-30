@@ -1,5 +1,14 @@
 {
-  "chist": "1996727d6111978dd29c18919262247c2ebbf5de",
-  "loopkit": "b2619655b9a5016cc51f2091801f23bc25264f8f",
-  "ai-delivery-bible": "a5c8b03402d45af178e62069c27f7601b0e86480"
+  "chist": {
+    "rev": "1996727d6111978dd29c18919262247c2ebbf5de",
+    "sha256": "edea10060638c9870facbeb01404b48832c7d8ad0fce684a39f7f0ab200524b1"
+  },
+  "loopkit": {
+    "rev": "b2619655b9a5016cc51f2091801f23bc25264f8f",
+    "sha256": "0aebd5c6d6e967eee5f039892b3051a00bc3a41a4c0d06aacad937ae4ee39258"
+  },
+  "ai-delivery-bible": {
+    "rev": "a5c8b03402d45af178e62069c27f7601b0e86480",
+    "sha256": "65d999f0b2cfb3c5294d8a8dbe6750342fbfaea1db0bfba9b290e3ac55e456f1"
+  }
 }

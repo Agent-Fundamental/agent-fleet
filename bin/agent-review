@@ -5,7 +5,6 @@ if [ "$#" -ne 1 ]; then
   exit 2
 fi
 root=$(git rev-parse --show-toplevel)
-git fetch -q origin
 base=$(git rev-parse --verify --end-of-options "$1^{commit}")
 git merge-base "$base" HEAD >/dev/null
 exec codex exec -p worker -s read-only -C "$root" \
