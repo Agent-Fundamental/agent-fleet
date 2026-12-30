@@ -1,0 +1,22 @@
+{
+  "claude": {
+    "cli": "claude",
+    "rules": ".claude/CLAUDE.md",
+    "skills": ".claude/skills"
+  },
+  "codex": {
+    "cli": "codex",
+    "rules": ".codex/AGENTS.md",
+    "skills": ".agents/skills"
+  },
+  "kiro": {
+    "cli": "kiro-cli",
+    "rules": ".kiro/steering/agent-fleet.md",
+    "skills": ".kiro/skills"
+  },
+  "agy": {
+    "cli": "agy",
+    "rules": ".gemini/GEMINI.md",
+    "skills": ".gemini/config/skills"
+  }
+}

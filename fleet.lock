@@ -1,0 +1,14 @@
+{
+  "chist": {
+    "rev": "1996727d6111978dd29c18919262247c2ebbf5de",
+    "sha256": "edea10060638c9870facbeb01404b48832c7d8ad0fce684a39f7f0ab200524b1"
+  },
+  "loopkit": {
+    "rev": "cd217113780366b32caa845bdbd550cffeff08d1",
+    "sha256": "d43205e2e1162878b39184bd0d8f22b23c158ae8a97e98f308312784ac3d7ef8"
+  },
+  "ai-delivery-bible": {
+    "rev": "a5c8b03402d45af178e62069c27f7601b0e86480",
+    "sha256": "65d999f0b2cfb3c5294d8a8dbe6750342fbfaea1db0bfba9b290e3ac55e456f1"
+  }
+}

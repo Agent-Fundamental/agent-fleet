@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Shared rules, skills and scoped workers for local coding agents."""
+import argparse
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parent
+HOME = Path.home()
+FLEET = HOME / ".config/agent-fleet"
+AGENTS = json.loads((ROOT / "config/agents.json").read_text())
+LOCK = json.loads((ROOT / "fleet.lock").read_text())
+SOURCES = {
+    "chist": ["chistlib"],
+    "loopkit": ["src/loopkit"],
+    "ai-delivery-bible": ["templates/AGENTS.md", "templates/ci", "templates/contracts"],
+}
+CACHE = HOME / ".local/share/agent-fleet"
+
+
+def create(base, rel, data, executable=False):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    base.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        parent = os.open(base, flags)
+        stack.callback(os.close, parent)
+        for part in rel.parts[:-1]:
+            try:
+                os.mkdir(part, dir_fd=parent)
+            except FileExistsError:
+                pass
+            parent = os.open(part, flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+        if isinstance(data, Path):
+            os.symlink(data, rel.name, dir_fd=parent)
+            return
+        tmp = ".fleet-" + uuid4().hex
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+        stack.callback(os.unlink, tmp, dir_fd=parent)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            if executable:
+                os.fchmod(fd, 0o700)
+        os.link(tmp, rel.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+
+
+def place(base, rel, data, apply, executable=False):
+    rel = Path(rel)
+    if rel.is_absolute() or ".." in rel.parts or not rel.name:
+        raise ValueError("unsafe destination")
+    path = base / rel
+    for part in reversed(rel.parents):
+        parent = base / part
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            print("blocked parent", rel)
+            return 1
+    if path.is_symlink() or path.exists():
+        if isinstance(data, Path):
+            same = path.exists() and data.exists() and path.samefile(data)
+        else:
+            same = (not path.is_symlink() and path.is_file()
+                    and (not executable or path.stat().st_mode & 0o100)
+                    and path.read_bytes() == data)
+        if not same:
+            print("preserved conflict", rel)
+        return int(not same)
+    if apply:
+        create(base, rel, data, executable)
+    print("created" if apply else "would create", rel)
+    return 0
+
+
+def install(args):
+    codex = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").expanduser()
+    if not args.shared_only and (not codex.is_absolute() or codex == Path("/")):
+        raise ValueError("choose an absolute CODEX_HOME directory")
+    files = {".config/agent-fleet/rules.md": "config/rules.md"}
+    if not args.shared_only:
+        files.update({a["rules"]: "config/entrypoint.md" for a in AGENTS.values()})
+        files.update({
+            ".codex/worker.config.toml": "config/worker.config.toml",
+            ".codex/config.toml": "config/config.toml",
+            ".gemini/antigravity-cli/settings.json": "config/settings.json",
+            ".local/bin/agent-review": "bin/agent-review",
+        })
+    command = shlex.join([sys.executable, "-I", str(ROOT / "fleet")])
+    launcher = f'#!/bin/sh\nexec {command} "$@"\n'.encode()
+    errors = place(HOME, ".local/bin/fleet", launcher, args.apply, True)
+    for dest, src in files.items():
+        base = HOME
+        if dest.startswith(".codex/"):
+            base, dest = codex, Path(dest).name
+        errors += place(base, dest, (ROOT / src).read_bytes(), args.apply, src.startswith("bin/"))
+    if args.with_tools:
+        errors += dependencies(args.apply)
+    return errors
+
+
+def skills():
+    folder = FLEET / "skills"
+    if folder.is_dir():
+        for item in sorted(folder.iterdir()):
+            if not item.name.startswith(".") and (item / "SKILL.md").is_file():
+                yield item
+
+
+def sync(apply):
+    errors = 0
+    folder = FLEET / "skills"
+    if folder.is_dir():
+        for entry in folder.iterdir():
+            if entry.is_symlink() and not (entry / "SKILL.md").is_file():
+                print("broken source", entry.name)
+                errors += 1
+    for item in skills():
+        for agent in AGENTS.values():
+            folder = HOME / agent["skills"]
+            if folder.is_symlink() and folder.resolve() == HOME / AGENTS["kiro"]["skills"]:
+                continue
+            errors += place(HOME, Path(agent["skills"]) / item.name, item, apply)
+    return errors
+
+
+def pinned(name):
+    rev = LOCK[name]["rev"]
+    if not re.fullmatch("[a-f0-9]{40}", rev):
+        raise ValueError(f"invalid revision for {name}")
+    return CACHE / name / rev
+
+
+def installed(name):
+    root = pinned(name)
+    if root.is_symlink() or not root.is_dir():
+        return False
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*"), key=lambda p: p.as_posix()):
+        if path.is_symlink():
+            return False
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            return False
+        rel = path.relative_to(root).as_posix().encode()
+        digest.update(rel + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest() == LOCK[name]["sha256"]
+
+
+def dependencies(apply):
+    errors = 0
+    for name, paths in SOURCES.items():
+        rev = LOCK[name]["rev"]
+        print(name, rev)
+        if not apply or installed(name):
+            continue
+        with TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "core.autocrlf=false", *args],
+                                               cwd=directory, timeout=90)
+            git("init", "-q")
+            git("remote", "add", "origin", f"https://github.com/Agent-Fundamental/{name}.git")
+            for attempt in range(2):
+                try:
+                    git("fetch", "-q", "--filter=blob:none", "--depth=1", "origin", rev)
+                    git("restore", "--source=FETCH_HEAD", "--worktree", "--", *paths)
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    if attempt:
+                        raise
+            if git("rev-parse", "FETCH_HEAD").decode().strip() != rev:
+                raise ValueError("unexpected dependency revision")
+            for entry in git("ls-tree", "-r", "--name-only", "-z", rev, "--", *paths).split(b"\0"):
+                if not entry:
+                    continue
+                rel = Path(os.fsdecode(entry))
+                if rel.suffix not in (".py", ".md", ".yml") or rel.name.endswith("-gate.yml"):
+                    continue
+                path = Path(directory) / rel
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError("unexpected dependency file")
+                errors += place(HOME, pinned(name).relative_to(HOME) / rel, path.read_bytes(), True)
+        if not installed(name):
+            raise ValueError(f"check the files under {pinned(name)} against fleet.lock")
+    return errors
+
+
+def init(apply):
+    template = pinned("ai-delivery-bible") / "templates"
+    if not installed("ai-delivery-bible"):
+        raise ValueError("run fleet deps --apply first")
+    errors = 0
+    for pattern in ("AGENTS.md", "contracts/*.yml", "ci/*.py"):
+        for path in sorted(template.glob(pattern)):
+            errors += place(Path.cwd(), path.relative_to(template), path.read_bytes(), apply)
+    return errors
+
+
+def tool(name, argv):
+    module, root = {
+        "loopkit": ("loopkit.fronts.cli", pinned("loopkit") / "src"),
+        "chist": ("chistlib.cli", pinned("chist")),
+    }[name]
+    if not installed(name) or not root.joinpath(*module.split(".")).with_suffix(".py").is_file():
+        raise ValueError("run fleet deps --apply first")
+    if name == "loopkit":
+        if sys.version_info < (3, 10):
+            raise ValueError("LoopKit requires Python 3.10 or newer")
+        os.environ["PATH"] = str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]
+    code = f"import sys; sys.path.insert(0, sys.argv.pop(1)); from {module} import main; sys.exit(main())"
+    return subprocess.call([sys.executable, "-I", "-B", "-c", code, str(root), *argv])
+
+
+def doctor(status=False):
+    errors = 0
+    for name, agent in AGENTS.items():
+        print(name, "available" if shutil.which(agent["cli"]) else "CLI missing")
+        if not status:
+            folder = HOME / agent["skills"]
+            if folder.is_dir():
+                for link in folder.iterdir():
+                    if link.is_symlink() and not (link / "SKILL.md").is_file():
+                        print("broken skill", name, link.name)
+                        errors += 1
+    for name in SOURCES:
+        present = installed(name)
+        if not present and pinned(name).exists():
+            print("incomplete", name)
+            errors += 1
+        print(name, LOCK[name]["rev"][:12], "installed" if present else "unavailable")
+    if not status:
+        for rel in [".config/agent-fleet/rules.md", ".local/bin/fleet"]:
+            if not (HOME / rel).is_file():
+                print("missing", rel)
+                errors += 1
+    return errors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("install", "sync", "init", "deps"):
+        p = sub.add_parser(name)
+        p.add_argument("--apply", action="store_true", help="create missing entries")
+        if name == "install":
+            p.add_argument("--with-tools", action="store_true")
+            p.add_argument("--shared-only", action="store_true", help="keep existing agent setup")
+    for name in ("doctor", "status"):
+        sub.add_parser(name)
+    for name in ("skills", "agents"):
+        sub.add_parser(name).add_argument("action", choices=["list"])
+    run = sub.add_parser("run")
+    run.add_argument("ticket")
+    run.add_argument("--tools", action="store_true", help="allow tool use in a trusted workspace")
+    sub.add_parser("resume").add_argument("session", nargs="?")
+    sub.add_parser("search").add_argument("query")
+    sub.add_parser("index")
+    sub.add_parser("review").add_argument("base", nargs="?", default="origin/main")
+    worker = sub.add_parser("worker")
+    worker.add_argument("role", choices=["code", "research", "reader"])
+    worker.add_argument("task")
+    args = parser.parse_args()
+    cmd = args.cmd
+    if cmd == "install":
+        return install(args)
+    if cmd == "sync":
+        return sync(args.apply)
+    if cmd == "deps":
+        return dependencies(args.apply)
+    if cmd == "init":
+        return init(args.apply)
+    if cmd in ("doctor", "status"):
+        return doctor(cmd == "status")
+    if cmd == "skills":
+        for item in skills():
+            print(item.name)
+    if cmd == "agents":
+        for name, agent in AGENTS.items():
+            print(name, agent["cli"], agent["rules"], agent["skills"])
+    if cmd == "run":
+        os.environ["LOOPKIT_DELIVER"] = "0"
+        os.environ["LOOPKIT_ENABLE_TOOLS"] = "1" if args.tools else "0"
+        return tool("loopkit", ["run", "--", args.ticket])
+    if cmd == "resume":
+        return tool("chist", ["resume", args.session or "--last"])
+    if cmd == "index":
+        return tool("chist", ["index", "--incremental"])
+    if cmd == "search":
+        return tool("chist", ["search", "--", args.query])
+    if cmd == "review":
+        return subprocess.call([ROOT / "bin/agent-review", args.base])
+    if cmd == "worker":
+        roles = {
+            "code": ["codex", "exec", "-p", "worker", "-s", "read-only", "-C", str(Path.cwd())],
+            "research": ["agy", "--model", "gemini-4-neon-medium", "--output-format", "json", "-p"],
+            "reader": ["kiro-cli", "chat", "--no-interactive", "--model", "claude-opus-5.5", "--trust-tools=fs_read"],
+        }
+        return subprocess.call([*roles[args.role], "[WORKER] " + args.task], stdin=subprocess.DEVNULL)
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        sys.exit(1 if main() else 0)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f"fleet: {exc}")
