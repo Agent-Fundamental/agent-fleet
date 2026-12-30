@@ -12,7 +12,7 @@ from uuid import uuid4
 
 PROVIDERS = ("claude", "codex", "agy", "kiro")
 ROLES = ("router", "derive", "code", "infra", "reviewer")
-QUOTA = re.compile(r"\b429\b|rate[ _-]?limit|insufficient[_ ]quota|quota (?:exceeded|exhausted)|usage limit|out of credits", re.I)
+QUOTA = re.compile(r"(?:error: )?(?:(?:http )?429(?: too many requests)?|rate[ _-]?limit(?:[ _-](?:reached|exceeded))?|insufficient[_ ]quota|quota (?:exceeded|exhausted)|usage limit reached|out of credits)\.?", re.I)
 ROOT = Path.home() / ".local/state/agent-fleet"
 
 
@@ -53,14 +53,31 @@ def command(name, prompt, model, remaining):
             cmd += ["--max-budget-usd", str(remaining)]
         return cmd, prompt
     if name == "codex":
-        return ["codex", "exec", "-p", "worker", "-s", "read-only", "--json",
+        return ["codex", "exec", "-p", "worker", "--ignore-user-config", "-s", "read-only",
+                "--disable", "shell_tool", "--disable", "unified_exec", "--json",
                 "--skip-git-repo-check", "--ephemeral", "-"], prompt
     if name == "agy":
+        message = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
         return ["agy", "--mode", "plan", "--sandbox", "--model", "gemini-4-neon-medium",
-                "--output-format", "json", "-p", prompt], None
+                "--disable-slash-commands", "--input-format", "stream-json",
+                "--output-format", "stream-json", "-p", ""], message
     if name == "kiro":
-        return ["kiro-cli", "chat", "--no-interactive", "--trust-tools=", prompt], None
+        return ["kiro-cli", "chat", "--no-interactive", "--trust-tools="], prompt
     raise ValueError("unknown provider")
+
+
+def quota_error(result):
+    if not result.stdout.strip() and QUOTA.fullmatch(result.stderr.strip()):
+        return True
+    try:
+        data = json.loads(result.stdout.strip().splitlines()[-1])
+        if data.get("event") == "result":
+            data = data["result"]
+        error = data.get("error", {})
+        code = error.get("code") or error.get("type")
+        return str(code).lower() in {"429", "rate_limit_exceeded", "insufficient_quota", "rate_limit_error"}
+    except (ValueError, KeyError, IndexError, AttributeError):
+        return False
 
 
 def parse(name, raw):
@@ -74,8 +91,14 @@ def parse(name, raw):
         if not messages or not usage or any(e.get("type") in ("turn.failed", "error") for e in events):
             raise ValueError("codex failed")
         return messages[-1], sum(u["input_tokens"] + u["output_tokens"] for u in usage), None
-    data = json.loads(raw)
-    if data.get("is_error") or data.get("status") in ("error", "failed"):
+    if name == "agy":
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        if not events or events[-1].get("event") != "result":
+            raise ValueError("missing final result")
+        data = events[-1]["result"]
+    else:
+        data = json.loads(raw)
+    if data.get("is_error") or data.get("error") or data.get("status") in ("error", "failed"):
         raise ValueError("provider error")
     usage = data.get("usage") or {}
     tokens = usage.get("total_tokens")
@@ -128,6 +151,8 @@ def invoke(role, payload):
                     raise ValueError(key + " budget exhausted")
             if opts["tokens"] and (spent["unmetered"] or name == "kiro"):
                 raise ValueError("token usage unavailable")
+            if opts["usd"] and name == "kiro":
+                raise ValueError("Kiro usage unavailable for USD budgets")
             price = opts["prices"].get(name)
             if opts["usd"] and (spent["unpriced"] or (name != "claude" and not price)):
                 raise ValueError("USD budget requires a price for this provider")
@@ -138,10 +163,9 @@ def invoke(role, payload):
             if timeout <= 0:
                 raise ValueError("provider deadline exhausted")
             try:
-                result = subprocess.run(cmd, input=stdin, stdin=subprocess.DEVNULL if stdin is None else None,
-                                        text=True, capture_output=True, cwd=cwd, timeout=timeout)
+                result = subprocess.run(cmd, input=stdin, text=True, capture_output=True, cwd=cwd, timeout=timeout)
                 if result.returncode:
-                    if QUOTA.search(result.stderr + result.stdout):
+                    if quota_error(result):
                         event["status"] = "quota"
                     raise ValueError("provider exit")
                 text, tokens, cost = parse(name, result.stdout)

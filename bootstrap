@@ -14,5 +14,9 @@ else
     if [ ! -x "$venv/bin/python" ]; then python3 -m venv "$venv"; fi
     "$venv/bin/python" -m pip install 'pytest>=8,<10' 'pyyaml>=6,<7'
 fi
-"$venv/bin/python" -I fleet install --with-tools --apply "$@"
+if ! "$venv/bin/python" -I fleet install --with-tools --apply "$@"; then
+    echo 'Install incomplete. Review conflicts, including any previous ~/.local/bin/fleet launcher.' >&2
+    "$venv/bin/python" -I fleet doctor --strict || true
+    exit 1
+fi
 "$venv/bin/python" -I fleet doctor --strict

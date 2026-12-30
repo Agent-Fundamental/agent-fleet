@@ -19,7 +19,9 @@ fleet doctor --strict
 
 The installer prepares a virtual environment with pytest and PyYAML, installs
 the three pinned tools and checks the result. Use `./bootstrap --shared-only`
-to keep existing agent configurations. Strict checks include the Python
+to skip provider configurations. A launcher for a different checkout or
+Python environment is preserved as a conflict. Inspect and move it aside
+before switching installations. Strict checks include the Python
 dependencies, all three pinned tools and at least one provider on PATH.
 To preview and install using your own Python environment instead, run
 
@@ -105,7 +107,9 @@ Text roles default to Claude. With `--provider auto`, Claude routes and
 reviews, Codex implements code and infra, and Antigravity derives tests.
 Select `claude`, `codex`, `agy` or `kiro` explicitly for all roles or override
 the reviewer. Each `--fallback NAME` authorizes sending the same prompt to
-another provider on a reported quota failure. Other failures stop the run.
+another provider on a recognized quota error code or exact CLI diagnostic.
+Other failures stop the run. Fleet sends ticket prompts through stdin.
+Use a current CLI supporting the worker flags and Antigravity stream JSON.
 
 The default cap is 12 calls including retries. Optional token and USD limits
 are checked between calls and on receiving results. A single request can
@@ -116,7 +120,10 @@ Missing usage blocks the corresponding limit, including Kiro token budgets.
 separately report unpriced or unmetered calls. The ledger excludes prompts
 and replies. Direct worker and review commands run outside this ledger.
 
-Use an isolated checkout with no sensitive data. Generated tests and gate
+Use an isolated account or container with no sensitive data. Text roles
+use temporary working directories. Claude tools and Codex shell commands
+are disabled. Antigravity plan mode and Kiro tool permissions can still
+allow local reads. Generated tests and gate
 commands can execute code. Inspect the evaluator before allowing
 `--trust-contracts`. Native Claude `--tools` also trusts contracts and
 disables Fleet routing and budgets. Inspect the gate and diff before approval.

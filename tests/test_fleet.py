@@ -67,15 +67,17 @@ def test_quota_only_fallback(setup, monkeypatch):
         names.append(cmd[0])
         if cmd[0] == "claude":
             return subprocess.CompletedProcess(cmd, 1, "", "rate limit reached")
-        return subprocess.CompletedProcess(cmd, 0, '{"response":"OK","usage":{"total_tokens":7}}', "")
+        reply = {"response": "OK", "usage": {"total_tokens": 7}}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": reply}), "")
     monkeypatch.setattr(subprocess, "run", call)
     assert providers.invoke("code", {"prompt": "private-input"}) == "OK"
     assert names == ["claude", "agy"]
     assert "private-input" not in providers.ledger("0" * 32).read_text()
 
 
-def test_no_failover_on_error(setup, monkeypatch):
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1, "", "invalid login"))
+@pytest.mark.parametrize("error", ["invalid login", "invalid ticket: 429", "failed\nrate limit reached"])
+def test_no_failover_on_error(setup, monkeypatch, error):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1, "", error))
     with pytest.raises(ValueError, match="claude failed"):
         providers.invoke("code", {"prompt": "task"})
 
@@ -96,6 +98,16 @@ def test_missing_price_and_usage(setup, monkeypatch):
     setup(provider="kiro", tokens=123)
     with pytest.raises(ValueError, match="unavailable"):
         providers.invoke("code", {"prompt": "task"})
+    setup(provider="kiro", usd=1, prices={"kiro": 2})
+    with pytest.raises(ValueError, match="unavailable"):
+        providers.invoke("code", {"prompt": "task"})
+
+
+def test_private_inputs_and_structured_quota():
+    for name in providers.PROVIDERS:
+        argv, data = providers.command(name, "private-input", None, None)
+        assert "private-input" in data and not any("private-input" in arg for arg in argv)
+    assert providers.quota_error(subprocess.CompletedProcess([], 1, '{"error":{"code":429}}', ""))
 
 
 def test_expired_bridge_never_starts_a_provider(setup, monkeypatch):
