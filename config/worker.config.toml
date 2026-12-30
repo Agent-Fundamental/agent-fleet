@@ -1,0 +1,12 @@
+model = "gpt-6.2-astra"
+model_reasoning_effort = "medium"
+
+[mcp_servers.node_repl]
+enabled = false
+
+[features]
+plugins = false
+apps = false
+hooks = false
+multi_agent = false
+omit_skill_descriptions = true
